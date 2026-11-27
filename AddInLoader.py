@@ -25,24 +25,6 @@ AddInLoader —— 通用 Excel 自定义加载项装载器
 结束进程。开机启动用计划任务（ONLOGON/交互式/RunLevel=Highest，--background
 静默驻留托盘），旧 Run 键自动迁移；没有可装载目标时自动取消开机启动。
 
-v1.0.1 安全加固：
-  1. 宿主校验：枚举到 XLMAIN/EXCEL7 后复核所属进程必须是 EXCEL.EXE，
-     WPS 表格复用同类窗口名一律跳过。
-  2. 路径信任四态：受信任位置 / 会话临时信任 / 同名异路径 / 未受信任；
-     临时启动与长期启动共用判据，同名异路径副本不装载、不执行宏。
-  3. 不持有加载项工作簿的 COM 引用，按名字取回并核对 FullName 后关闭；
-     判重逻辑同步改用工作簿在位检查。
-  4. 关闭 Excel 前先提示保存并轮询等待（最多 45 秒），超时经确认才强制
-     结束；高级选项可改为超时自动强制结束。
-  5. 日志落盘，--selfcheck 输出源文件/exe 的 SHA-256，tests/test_v101.py
-     为不依赖 Excel 的回归脚本。
-  6. README 醒目标注 %APPDATA% 管理目录作为用户可写受信任位置的残余风险。
-  7. 开机启动改为计划任务 ONLOGON + /IT + /RL HIGHEST；旧 Run 键自动迁移，
-     任务路径/权限异常自修复，程序文件或加载目标消失时自动取消。
-
-v1.0.2 修复：
-  受信任位置登记/撤销后即时清除信任缓存，界面状态与日志不再滞后 30 秒。
-
 通道：oleacc!AccessibleObjectFromWindow(OBJID_NATIVEOM) 取 Excel Application，
 微软文档化的 Office Native OM 附着方式；不挂钩子、不注入、不写 HKLM。
 
@@ -53,7 +35,7 @@ v1.0.2 修复：
   AddInLoader.exe --xlam <路径>   仅装载指定 xlam（排障用，跳过自动发现）
 """
 # 版本信息（统一在此维护，随版本更新）
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 import ctypes
 import base64
@@ -97,6 +79,7 @@ TRUST_LABELS = {
     TRUST_DENIED: "未受信任",
 }
 RELEASE_PAGE_URL = "https://github.com/YehOlt/AddInLoader/releases"
+README_URL = "https://github.com/YehOlt/AddInLoader/blob/main/README.md"
 UPDATE_API = "https://api.github.com/repos/YehOlt/AddInLoader/releases/latest"
 TAGS_API = "https://api.github.com/repos/YehOlt/AddInLoader/tags"
 UPDATE_MANIFEST = "https://raw.githubusercontent.com/YehOlt/AddInLoader/refs/heads/main/update.json"
@@ -637,6 +620,13 @@ def xlam_allowed(path):
     """路径层判据（不含运行时的同名异路径态），返回 (是否允许, 原因)。"""
     state, why = trust_state(path)
     return state in (TRUST_SESSION, TRUST_TRUSTED), why
+
+
+def unchecked_temp_paths(extra, deselected, registered=None):
+    """从临时启动项里筛出已取消勾选、且未登记为长期启动的路径。"""
+    is_registered = registered or registered_at
+    return [p for p in extra
+            if norm_path(p) in deselected and not is_registered(p)]
 
 
 def _read_managed():
@@ -1576,7 +1566,7 @@ def launch_verified_exe(path):
 def run_one_click_update(manifest_url=None, log=print, dry_run=False, current=VERSION):
     """一键更新：清单验签 → 版本比较 → 下载校验 → （非 dry_run）启动新版。
     返回用户可读的汇总文本。"""
-    log("检查更新：正在获取版本清单…")
+    log("检查更新：正在获取版本清单… " + MANIFEST_API)
     m, err = fetch_update_manifest(manifest_url)
     if err:
         return "失败：%s" % err
@@ -1787,6 +1777,12 @@ class LoaderApp:
         self.btn_pick = ttk.Button(btnf, text="临时启动",
                                    command=self.choose_xlam, width=12)
         self.btn_pick.pack(side="left")
+        self.btn_clear = ttk.Button(btnf, text="清除未勾选",
+                                    command=self.clear_unchecked_temp, width=12)
+        self.btn_clear.pack(side="left", padx=6)
+        ToolTip(self.btn_clear,
+                "关闭已取消勾选的临时启动加载项，移出临时列表并撤销会话信任。"
+                "不删除文件、不影响长期启动项。")
         self.btn_refresh = ttk.Button(btnf, text="刷新", command=self.refresh,
                                       width=11)
         self.btn_refresh.pack(side="left", padx=6)
@@ -1890,7 +1886,7 @@ class LoaderApp:
         if self.background:
             self.hide_to_tray()
         elif is_autostart():
-            self.append_log("已设为开机启动（可在“选项”区取消）。")
+            self.append_log("已设为开机启动（可在「选项」区取消）。")
 
     def open_managed_dir(self):
         """在资源管理器中打开管理目录，不存在则先创建。"""
@@ -1937,7 +1933,6 @@ class LoaderApp:
         dlg.title("发现新版本")
         dlg.transient(parent)
         dlg.resizable(False, False)
-        dlg.grab_set()
 
         def close(choice):
             chosen["value"] = choice
@@ -1950,10 +1945,10 @@ class LoaderApp:
         ttk.Label(page, text="\n请选择处理方式：", anchor="w").pack(anchor="w")
         row = ttk.Frame(page)
         row.pack(pady=(14, 0), fill="x")
-        ttk.Button(row, text="直接下载", width=12,
-                   command=lambda: close("download")).pack(side="left")
         ttk.Button(row, text="发布页", width=10,
-                   command=lambda: close("page")).pack(side="left", padx=(8, 0))
+                   command=lambda: close("page")).pack(side="left")
+        ttk.Button(row, text="直接下载", width=12,
+                   command=lambda: close("download")).pack(side="left", padx=(8, 0))
         ttk.Button(row, text="暂不更新", width=10,
                    command=lambda: close("skip")).pack(side="left", padx=(8, 0))
 
@@ -1963,6 +1958,7 @@ class LoaderApp:
         x = parent.winfo_rootx() + (parent.winfo_width() - dlg.winfo_width()) // 2
         y = parent.winfo_rooty() + (parent.winfo_height() - dlg.winfo_height()) // 2
         dlg.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
+        dlg.grab_set()
         dlg.wait_window()
         return chosen["value"]
 
@@ -1979,16 +1975,27 @@ class LoaderApp:
         else:
             self.append_log("选择暂不更新：%s" % latest)
 
-    def check_for_update(self, parent, silent=False):
+    def check_for_update(self, parent, silent=False, report=None):
         """检查更新：手动按钮与启动检查共用。清单校验 → 三选一。
 
-        silent=True 时抑制「已是最新版」与失败弹窗，发现新版照常三选一。
+        「已是最新版」只写日志、不弹说明窗；没有日志面板的调用方（关于窗）
+        传 report 回调，把进度与结果写在自己的状态行上。silent=True（启动
+        检查）连失败询问也不弹，发现新版照常三选一。
         """
         box = queue.Queue()
+
+        def say(text):
+            if report:
+                try:
+                    report(text)
+                except tk.TclError:
+                    pass  # 调用方的窗口已关闭
 
         def worker():
             box.put(fetch_update_manifest())
 
+        self.append_log("检查更新：正在获取版本清单… " + MANIFEST_API)
+        say("正在检查更新…")
         threading.Thread(target=worker, daemon=True).start()
 
         def poll():
@@ -1998,7 +2005,8 @@ class LoaderApp:
                 self.root.after(100, poll)
                 return
             if err:
-                self.append_log("检查更新失败：%s" % err)
+                self.append_log("检查更新失败：%s｜主清单：%s｜备用：%s" % (err, MANIFEST_API, UPDATE_MANIFEST))
+                say("检查更新失败：%s" % err)
                 if silent:
                     return
                 answer = messagebox.askyesno(
@@ -2011,9 +2019,7 @@ class LoaderApp:
             latest = manifest["version"]
             if compare_versions(latest, VERSION) <= 0:
                 self.append_log("当前已是最新版 v%s。" % VERSION)
-                if not silent:
-                    messagebox.showinfo(
-                        "检查更新", "当前已是最新版 v%s。" % VERSION, parent=parent)
+                say("当前已是最新版 v%s。" % VERSION)
                 return
             self.append_log("发现新版本 %s，当前版本 v%s。" % (latest, VERSION))
             self._handle_update_found(parent, manifest, latest)
@@ -2043,25 +2049,24 @@ class LoaderApp:
                 self.root.after(100, poll)
                 return
             if err:
-                self.append_log("下载或校验失败：%s" % err)
+                self.append_log("下载或校验失败：%s｜下载地址：%s" % (err, manifest.get("url", "")))
                 messagebox.showerror("更新失败", "下载或校验失败：%s" % err, parent=parent)
                 return
             self.append_log("下载完成并通过 SHA-256 校验：%s" % path)
             ok, err = launch_verified_exe(path)
             if not ok:
+                self.append_log("新版启动失败：%s｜文件：%s" % (err, path))
                 messagebox.showerror("更新失败", "新版已下载并校验，但启动失败：%s\n文件：%s" % (err, path),
                                      parent=parent)
                 return
-            messagebox.showinfo(
-                "更新完成",
-                "新版 %s 已下载并启动。\n\n当前窗口即将被新版接管，旧版文件保留不变。"
-                % latest, parent=parent)
+            self.append_log("已启动新版本 %s；旧版退出。" % latest)
+            self.exit_app()
 
         self.root.after(100, poll)
 
 
     def show_about(self, auto_close=False):
-        """关于窗：含两种启动模式对比表，发布页与检查更新按钮。"""
+        """关于窗：含两种启动模式对比表，使用说明与检查更新按钮。"""
         dlg = tk.Toplevel(self.root)
         dlg.title("关于")
         dlg.transient(self.root)
@@ -2091,7 +2096,7 @@ class LoaderApp:
             ("作用范围", "装载器运行时持续装载", "下次手动打开 Excel 自动加载"),
             ("写注册表", "不写", "写 OPEN + 受信任位置"),
             ("文件处理", "直接用原文件", "复制副本到管理目录（加 AIL_ 前缀）"),
-            ("覆盖的场景", "临时用一下，不常驻", "日常手动开 Excel 时免得每次都装"),
+            ("适用场景", "临时使用，不常驻", "日常使用，免去每次手动装载"),
             ("装载器退出后", "失效", "仍然有效"),
         ]
         table = tk.Frame(page, bg="#d8e4d8", bd=1)
@@ -2118,12 +2123,14 @@ class LoaderApp:
 
         btn_row = ttk.Frame(page)
         btn_row.pack(pady=(12, 0))
-        ttk.Button(btn_row, text="发布页",
-                   command=lambda: self.open_release_page(RELEASE_PAGE_URL)
-                   ).pack(side="left")
+        ttk.Button(btn_row, text="使用说明",
+                   command=self.open_readme).pack(side="left")
+        status = ttk.Label(page, text="", foreground="#777777", wraplength=380)
         ttk.Button(btn_row, text="检查更新",
-                   command=lambda: self.check_for_update(dlg)
+                   command=lambda: self.check_for_update(
+                       dlg, report=lambda msg: status.configure(text=msg))
                    ).pack(side="left", padx=(8, 0))
+        status.pack(pady=(8, 0))
 
         dlg.bind("<Escape>", close)
         dlg.protocol("WM_DELETE_WINDOW", close)
@@ -2288,6 +2295,39 @@ class LoaderApp:
         self.append_log("已选择 %s，正在临时装载（装载器退出或取消勾选后失效，未写注册表%s）"
                         % (os.path.basename(path), note))
 
+    def clear_unchecked_temp(self):
+        """清除已取消勾选的临时启动项：即时卸载并移出临时列表，无需重启。"""
+        with self.lock:
+            targets = list(unchecked_temp_paths(self.extra, self.deselected))
+        if not targets:
+            self.append_log("没有已取消勾选的临时启动项需要清除。")
+            return
+        names = [os.path.basename(p) for p in targets]
+        cleared = set()
+        for path in targets:
+            n = norm_path(path)
+            cleared.add(n)
+            for hwnd in find_excel_doc_windows():
+                app = get_excel_app(hwnd)
+                if app is not None:
+                    try:
+                        unload_from_excel(app, hwnd, path)
+                    except Exception as exc:
+                        self.append_log("卸载 %s 失败：%s" % (os.path.basename(path), exc))
+            self.unloadq.put(path)
+            _SESSION_TRUSTED.discard(n)
+            _SKIP_LOGGED.discard(n)
+            clear_addin_load_time(path)
+            clear_addin_manager_entry(path)
+        with self.lock:
+            self.extra = [p for p in self.extra if norm_path(p) not in cleared]
+        self.kick.set()
+        self.build_list()
+        self.set_initial_status()
+        self.append_log("已清除 %d 项未勾选的临时启动：%s"
+                        % (len(targets), "、".join(names)))
+        self.sync_autostart_with_targets()
+
     def register_pick(self):
         path = filedialog.askopenfilename(
             title="选择要长期启动的 Excel 加载项",
@@ -2319,7 +2359,7 @@ class LoaderApp:
         ttk.Label(frame, text=reason, wraplength=390,
                   justify="left").pack(anchor="w")
         ttk.Label(frame, text="请先保存工作并关闭所有 Excel 窗口。Excel 退出时会写回加载项状态，"
-                  "所以这一步不能跳过。", wraplength=390, justify="left",
+                  "此步骤不可跳过。", wraplength=390, justify="left",
                   foreground="#8a6d00").pack(anchor="w", pady=(8, 0))
         lbl = tk.Label(frame, anchor="w", font=("Consolas", 9),
                        foreground="#555555")
@@ -2661,6 +2701,10 @@ class LoaderApp:
         url = url or RELEASE_PAGE_URL
         self.append_log("打开发布页 %s" % url)
         webbrowser.open(url)
+
+    def open_readme(self):
+        self.append_log("打开使用说明 %s" % README_URL)
+        webbrowser.open(README_URL)
 
     def poll(self):
         try:
