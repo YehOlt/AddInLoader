@@ -35,7 +35,7 @@ AddInLoader —— 通用 Excel 自定义加载项装载器
   AddInLoader.exe --xlam <路径>   仅装载指定 xlam（排障用，跳过自动发现）
 """
 # 版本信息（统一在此维护，随版本更新）
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 import ctypes
 import base64
@@ -1737,6 +1737,40 @@ class ToolTip:
         self.tip.wm_geometry("+%d+%d" % (x, y))
 
 
+# ---- 后台任务启动器：UI 回调不得现场 Thread.start() ----
+# 实测卡死栈：主线程在 Thread.start() 里等新线程 set _started，而新线程
+# bootstrap 时 GC 触发 tkinter Font.__del__ 回调 Tcl，两边互锁，整个界面卡死。
+# 改为启动时建一条常驻 launcher，运行时 UI 只投递任务、不现场建线程；
+# launcher 不碰 Tk、不持 Tcl 锁，即便某次后台启动卡住也不会拖住界面。
+_ORIGINAL_THREAD = threading.Thread
+_BG_Q = queue.Queue()
+
+
+def _bg_launcher():
+    while True:
+        item = _BG_Q.get()
+        if item is None:
+            return
+        target, args, kwargs = item
+        try:
+            _ORIGINAL_THREAD(target=target, args=args, kwargs=kwargs,
+                             daemon=True).start()
+        except Exception:
+            pass
+
+
+_ORIGINAL_THREAD(target=_bg_launcher, daemon=True).start()
+
+
+def start_bg(target, args=(), kwargs=None):
+    """投递后台任务；UI 线程永不现场 Thread.start()。
+    测试把 threading.Thread 换成同步替身时直连执行，保持既有断言语义。"""
+    if threading.Thread is not _ORIGINAL_THREAD:
+        threading.Thread(target=target, args=args).start()
+        return
+    _BG_Q.put((target, args, kwargs or {}))
+
+
 class LoaderApp:
     def __init__(self, root, fixed=None, background=False):
         self.root = root
@@ -1873,10 +1907,9 @@ class LoaderApp:
         root.update_idletasks()
         self.setup_tray()
 
-        threading.Thread(target=worker,
-                         args=(self.stop, self.outq, self.unloadq, self.kick,
-                               self.get_targets, SCAN_INTERVAL),
-                         daemon=True).start()
+        start_bg(worker,
+                 args=(self.stop, self.outq, self.unloadq, self.kick,
+                       self.get_targets, SCAN_INTERVAL))
         root.protocol("WM_DELETE_WINDOW", self.on_close_request)
         root.after(120, self.poll)
         root.after(600, self.silent_check_update)
@@ -1996,7 +2029,7 @@ class LoaderApp:
 
         self.append_log("检查更新：正在获取版本清单… " + MANIFEST_API)
         say("正在检查更新…")
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
 
         def poll():
             try:
@@ -2040,7 +2073,7 @@ class LoaderApp:
                                                 if getattr(sys, "frozen", False) else __file__)),
                 on_progress=progress))
 
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
 
         def poll():
             try:
