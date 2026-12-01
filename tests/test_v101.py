@@ -343,10 +343,13 @@ def test_run_log():
 
 
 def test_version_arbitration():
-    check("版本元组解析", m.version_tuple("v1.0.1") == (1, 0, 1)
-          and m.version_tuple("1.2.10") == (1, 2, 10))
+    check("版本元组解析（补四段）", m.version_tuple("v1.0.1") == (1, 0, 1, 0)
+          and m.version_tuple("1.2.10") == (1, 2, 10, 0))
+    check("四段版本号原样保留", m.version_tuple("1.0.5.1") == (1, 0, 5, 1)
+          and m.version_tuple("1.0.5.0") == (1, 0, 5, 0))
     check("exe 文件名版本解析", m.exe_version(
-        r"C:\x\AddInLoader_v1.0.0.exe") == (1, 0, 0))
+        r"C:\x\AddInLoader_v1.0.0.exe") == (1, 0, 0, 0)
+          and m.exe_version(r"C:\x\AddInLoader_v1.0.5.1.exe") == (1, 0, 5, 1))
     check("无版本 exe 识别不了", m.exe_version(
         r"C:\x\AddInLoader.exe") is None)
 
@@ -357,7 +360,7 @@ def test_version_arbitration():
     cases = []
     with patched(m, "VERSION", "1.0.1"):
         with patched(m, "running_loader_versions",
-                     lambda: [(11, OLDER, (1, 0, 0))]):
+                     lambda: [(11, OLDER, (1, 0, 0, 0))]):
             with patched(m, "terminate_pids", lambda p: cases.append(("kill", list(p))) or len(p)):
                 with patched(m, "clear_lower_autostart",
                              lambda p: cases.append(("clear", list(p))) or ["旧计划任务"]):
@@ -369,7 +372,7 @@ def test_version_arbitration():
 
     with patched(m, "VERSION", "1.0.1"):
         with patched(m, "running_loader_versions",
-                     lambda: [(12, HIGHER, (1, 1, 0))]):
+                     lambda: [(12, HIGHER, (1, 1, 0, 0))]):
             with patched(m, "terminate_pids", lambda p: (_ for _ in ()).throw(
                     AssertionError("不应结束更高版本"))):
                 check("更高版本在跑则让位", m.take_over_older_instances() is None)
@@ -383,7 +386,7 @@ def test_version_arbitration():
 
     with patched(m, "VERSION", "1.0.1"):
         with patched(m, "running_loader_versions",
-                     lambda: [(14, MINE, (1, 0, 1))]):
+                     lambda: [(14, MINE, (1, 0, 1, 0))]):
             with patched(m, "terminate_pids", lambda p: (_ for _ in ()).throw(
                     AssertionError("不应结束同版本"))):
                 check("同版本在跑则让位", m.take_over_older_instances() is None)
@@ -428,6 +431,9 @@ def test_check_update_logic():
           and m.compare_versions("v1.0.1", "1.0.1") == 0)
     check("版本比较：多位数段",
           m.compare_versions("1.2.10", "1.2.9") == 1)
+    check("版本比较：四段", m.compare_versions("1.0.5.1", "1.0.5") == 1
+          and m.compare_versions("1.0.5.0", "1.0.5") == 0
+          and m.compare_versions("1.0.5", "1.0.5.1") == -1)
 
     class Resp:
         def __enter__(self):

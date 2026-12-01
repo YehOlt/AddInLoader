@@ -1,6 +1,9 @@
-# AddInLoader v1.0.4
+# AddInLoader v1.0.5
 
-[![Release v1.0.4](https://img.shields.io/badge/Release-v1.0.4-217346)](https://github.com/YehOlt/AddInLoader/releases)
+> 作者与版权：YehOlt · Copyright (c) 2026 YehOlt · [MIT License](https://github.com/YehOlt/AddInLoader/blob/main/LICENSE)
+> 源码与发布页：https://github.com/YehOlt/AddInLoader
+
+[![Release v1.0.5](https://img.shields.io/badge/Release-v1.0.5-217346)](https://github.com/YehOlt/AddInLoader/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-217346)](https://github.com/YehOlt/AddInLoader/blob/main/LICENSE)
 ![Platform Windows](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
 ![Excel 加载项](https://img.shields.io/badge/Excel-%E5%8A%A0%E8%BD%BD%E9%A1%B9-217346?logo=microsoftexcel&logoColor=white)
@@ -97,7 +100,3 @@
 8. **设置即时生效**：长期启动后自动将管理目录登记为 Excel 受信任位置，界面状态同步更新；移除最后一个长期副本时自动撤销该登记。登记失败时加载项仍正常装载，状态显示红色「未受信任」并给出提示。
 9. **临时项即时清理**：「清除未勾选」仅处理已取消勾选的临时启动项，不涉及长期启动项、不删除源文件，也不影响未勾选的自动发现项。
 
-## 许可
-
-
-[MIT License](https://github.com/YehOlt/AddInLoader/blob/main/LICENSE)

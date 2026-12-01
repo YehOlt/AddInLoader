@@ -35,7 +35,7 @@ AddInLoader —— 通用 Excel 自定义加载项装载器
   AddInLoader.exe --xlam <路径>   仅装载指定 xlam（排障用，跳过自动发现）
 """
 # 版本信息（统一在此维护，随版本更新）
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 import ctypes
 import base64
@@ -62,6 +62,12 @@ from tkinter import scrolledtext, ttk, filedialog, messagebox
 
 import comtypes
 import comtypes.automation as auto
+
+
+def _is_frozen():
+    """PyInstaller 设 sys.frozen；Nuitka 的 __file__ 指向不存在的临时源码。"""
+    return getattr(sys, "frozen", False) or not os.path.isfile(__file__)
+
 
 TOOL_NAME = "AddInLoader"
 AIL_PREFIX = "AIL_"
@@ -1095,8 +1101,8 @@ def worker(stop, outq, unloadq, kick, get_targets, interval):
 
 # ---- 开机启动：计划任务 Highest ----
 def autostart_command():
-    exe = sys.executable
-    if getattr(sys, "frozen", False):
+    exe = os.path.abspath(sys.argv[0]) if _is_frozen() else sys.executable
+    if _is_frozen():
         return '"%s" --background' % exe
     return '"%s" "%s" --background' % (exe, os.path.abspath(__file__))
 
@@ -1217,9 +1223,10 @@ def migrate_autostart():
 
 
 def autostart_targets_exist():
-    if not os.path.isfile(sys.executable):
+    exe = os.path.abspath(sys.argv[0]) if _is_frozen() else sys.executable
+    if not os.path.isfile(exe):
         return False
-    return (getattr(sys, "frozen", False)
+    return (_is_frozen()
             or os.path.isfile(os.path.abspath(__file__)))
 
 
@@ -1247,18 +1254,25 @@ def autostart_health_fix():
 
 
 _LOADER_EXE_RE = re.compile(r"^AddInLoader.*\.exe$", re.I)
-_EXE_VERSION_RE = re.compile(r"[_-]v?(\d+)\.(\d+)\.(\d+)", re.I)
+_EXE_VERSION_RE = re.compile(r"[_-]v?(\d+(?:\.\d+){2,3})", re.I)
 
 
 def version_tuple(text):
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text))
-    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    """解析 1~4 段版本号并补足到四段；识别不了返回 (0, 0, 0, 0)。"""
+    m = re.search(r"(\d+(?:\.\d+){2,3})", str(text))
+    if not m:
+        return (0, 0, 0, 0)
+    parts = tuple(int(x) for x in m.group(1).split("."))
+    return parts + (0,) * (4 - len(parts))
 
 
 def exe_version(path):
-    """从 exe 文件名解析版本；识别不了返回 None（保守让位，不误杀）。"""
+    """从 exe 文件名解析版本（补足四段）；识别不了返回 None（保守让位，不误杀）。"""
     m = _EXE_VERSION_RE.search(os.path.basename(str(path)))
-    return tuple(int(x) for x in m.groups()) if m else None
+    if not m:
+        return None
+    parts = tuple(int(x) for x in m.group(1).split("."))
+    return parts + (0,) * (4 - len(parts))
 
 
 def iter_loader_processes():
@@ -1455,14 +1469,14 @@ def validate_update_manifest(m):
     """字段校验；非法抛 ValueError。"""
     if not isinstance(m, dict):
         raise ValueError("清单必须是 JSON 对象")
-    if version_tuple(m.get("version")) == (0, 0, 0):
+    if version_tuple(m.get("version")) == (0, 0, 0, 0):
         raise ValueError("清单 version 非法")
     exe = m.get("exe")
     if not isinstance(exe, str) or not exe.lower().endswith(".exe"):
         raise ValueError("清单 exe 必须以 .exe 结尾")
     if re.search(r"[\\/]", exe) or ".." in exe:
         raise ValueError("清单 exe 不得含路径分隔或 ..")
-    if not re.search(r"[_-]v?(\d+\.\d+\.\d+)", exe, re.I):
+    if not re.search(r"[_-]v?(\d+(?:\.\d+){2,3})", exe, re.I):
         raise ValueError("清单 exe 文件名必须含可解析版本号")
     sha = m.get("sha256")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
@@ -1574,7 +1588,8 @@ def run_one_click_update(manifest_url=None, log=print, dry_run=False, current=VE
     if compare_versions(latest, current) <= 0:
         return "当前已是最新版 v%s。" % current
     log("发现新版本 %s（当前 v%s），开始下载…" % (latest, current))
-    exe_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    exe_dir = os.path.dirname(os.path.abspath(sys.argv[0])
+                              if _is_frozen() else os.path.abspath(__file__))
     path, err = download_verified_exe(m, exe_dir)
     if err:
         return "失败：%s" % err
@@ -1628,7 +1643,7 @@ def selfcheck(xlam):
             "已启用（旧 Run 键，待迁移）" if _legacy_run_value() else "未启用"))
     print("超时自动强制    : %s" % (
         "已启用" if read_prefs().get(FORCE_PREF_KEY) else "未启用（超时后询问）"))
-    target = sys.executable if getattr(sys, "frozen", False) else __file__
+    target = os.path.abspath(sys.argv[0]) if _is_frozen() else __file__
     try:
         digest = hashlib.sha256()
         with open(target, "rb") as fh:
@@ -1735,6 +1750,40 @@ class ToolTip:
         x = min(x, sw - self.tip.winfo_width() - 8)
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
         self.tip.wm_geometry("+%d+%d" % (x, y))
+
+
+# ---- 后台任务启动器：UI 回调不得现场 Thread.start() ----
+# 实测卡死栈：主线程在 Thread.start() 里等新线程 set _started，而新线程
+# bootstrap 时 GC 触发 tkinter Font.__del__ 回调 Tcl，两边互锁，整个界面卡死。
+# 改为启动时建一条常驻 launcher，运行时 UI 只投递任务、不现场建线程；
+# launcher 不碰 Tk、不持 Tcl 锁，即便某次后台启动卡住也不会拖住界面。
+_ORIGINAL_THREAD = threading.Thread
+_BG_Q = queue.Queue()
+
+
+def _bg_launcher():
+    while True:
+        item = _BG_Q.get()
+        if item is None:
+            return
+        target, args, kwargs = item
+        try:
+            _ORIGINAL_THREAD(target=target, args=args, kwargs=kwargs,
+                             daemon=True).start()
+        except Exception:
+            pass
+
+
+_ORIGINAL_THREAD(target=_bg_launcher, daemon=True).start()
+
+
+def start_bg(target, args=(), kwargs=None):
+    """投递后台任务；UI 线程永不现场 Thread.start()。
+    测试把 threading.Thread 换成同步替身时直连执行，保持既有断言语义。"""
+    if threading.Thread is not _ORIGINAL_THREAD:
+        threading.Thread(target=target, args=args).start()
+        return
+    _BG_Q.put((target, args, kwargs or {}))
 
 
 class LoaderApp:
@@ -1873,10 +1922,9 @@ class LoaderApp:
         root.update_idletasks()
         self.setup_tray()
 
-        threading.Thread(target=worker,
-                         args=(self.stop, self.outq, self.unloadq, self.kick,
-                               self.get_targets, SCAN_INTERVAL),
-                         daemon=True).start()
+        start_bg(worker,
+                 args=(self.stop, self.outq, self.unloadq, self.kick,
+                       self.get_targets, SCAN_INTERVAL))
         root.protocol("WM_DELETE_WINDOW", self.on_close_request)
         root.after(120, self.poll)
         root.after(600, self.silent_check_update)
@@ -1996,7 +2044,7 @@ class LoaderApp:
 
         self.append_log("检查更新：正在获取版本清单… " + MANIFEST_API)
         say("正在检查更新…")
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
 
         def poll():
             try:
@@ -2036,11 +2084,11 @@ class LoaderApp:
                     "下载中：%d / %s 字节" % (done, total)))
             box.put(download_verified_exe(
                 manifest,
-                os.path.dirname(os.path.abspath(sys.executable
-                                                if getattr(sys, "frozen", False) else __file__)),
+                os.path.dirname(os.path.abspath(sys.argv[0])
+                                if _is_frozen() else os.path.abspath(__file__)),
                 on_progress=progress))
 
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
 
         def poll():
             try:
@@ -2131,6 +2179,15 @@ class LoaderApp:
                        dlg, report=lambda msg: status.configure(text=msg))
                    ).pack(side="left", padx=(8, 0))
         status.pack(pady=(8, 0))
+
+        tk.Frame(page, bg="#dddddd", height=1).pack(fill="x", pady=(14, 0))
+        footer = tk.Frame(page, bg="#f0f0f0", padx=10, pady=8)
+        footer.pack(fill="x")
+        repo = RELEASE_PAGE_URL.rsplit("/releases", 1)[0][8:]
+        tk.Label(footer,
+                 text="Copyright (c) 2026 YehOlt · MIT License\n源码与发布：%s" % repo,
+                 bg="#f0f0f0", fg="#777777", justify="left",
+                 anchor="w").pack(fill="x")
 
         dlg.bind("<Escape>", close)
         dlg.protocol("WM_DELETE_WINDOW", close)
