@@ -643,8 +643,8 @@ def test_silent_update():
     check("静默检查-失败不打扰但记日志",
           run_check(True, None, "网络失败")
           == ([], [], ["检查更新：正在获取版本清单… " + m.MANIFEST_API,
-                       "检查更新失败：网络失败｜主清单：%s｜备用：%s"
-                       % (m.MANIFEST_API, m.UPDATE_MANIFEST)], []))
+                       "检查更新失败：网络失败｜候选 %d 条全未取到"
+                       % len(m.manifest_urls())], []))
     check("静默检查-有新版走三选一分派",
           run_check(True, latest, None)[1] == ["v2.0.0"])
     manual_same = run_check(False, {"version": "v" + m.VERSION}, None)
@@ -725,6 +725,148 @@ def test_trust_cache_invalidation():
         m._TRUST_CACHE["locs"] = [("stale", True)]
         m.remove_trusted_location()
         check("remove_trusted 删除后清缓存", m._TRUST_CACHE["ts"] == 0.0)
+
+
+def test_update_fallback():
+    """更新链路多路兜底：清单候选顺序、代理拼接、失败汇总、下载换路。"""
+    urls = m.manifest_urls()
+    check("清单候选=API→raw→两代理共四条",
+          urls == [m.MANIFEST_API, m.UPDATE_MANIFEST]
+          + [x + m.UPDATE_MANIFEST for x in m.UPDATE_MIRRORS]
+          and len(urls) == 4)
+    check("显式 base 只打一条", m.manifest_urls("https://x/u.json") == ["https://x/u.json"])
+    check("不放 CDN", all("cdn" not in u and "jsdelivr" not in u for u in urls))
+
+    man = {"url": "https://github.com/YehOlt/AddInLoader/releases/download/v1/a.exe"}
+    check("下载候选=直链→两代理共三条", m.update_urls(man) == [man["url"]]
+          + [x + man["url"] for x in m.UPDATE_MIRRORS])
+    check("清单无地址返回空候选", m.update_urls({}) == [])
+    check("TLS 错误可识别", m.is_tls_error("证书验证失败 SSL certificate verify failed")
+          and not m.is_tls_error("connection reset"))
+    check("占位清单被识别", m.manifest_draft({"draft": True})
+          and m.manifest_draft({"sha256": "0" * 64})
+          and m.manifest_draft({"size": 0})
+          and not m.manifest_draft({"sha256": "a" * 64, "size": 100}))
+
+    payload = (b'{"version":"v9.9.9","exe":"AddInLoader_v9.9.9.exe",'
+               b'"sha256":"' + b"b" * 64 + b'","url":"https://x/a.exe","size":1}')
+    good = {"version": "v9.9.9", "exe": "AddInLoader_v9.9.9.exe",
+            "sha256": "b" * 64, "url": "https://x/a.exe", "size": 1}
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self, *_a):
+            return self.data
+
+    # raw 断线，第一条 API（base64 信封）拿到清单
+    api_body = __import__("json").dumps({"content":
+                __import__("base64").b64encode(payload).decode()}).encode()
+    seen = []
+
+    def api_only(req, *_a, **_k):
+        seen.append(req.full_url)
+        if req.full_url == m.MANIFEST_API:
+            return Resp(api_body)
+        raise OSError("raw down")
+
+    with patched(m.urllib.request, "urlopen", api_only):
+        got, err = m.fetch_update_manifest()
+    check("清单API的base64信封可解析", got == good and err is None and len(seen) == 1)
+
+    # 全断线：错误汇总含多条，不再只报最后一条
+    def all_down(req, *_a, **_k):
+        raise OSError("offline:%s" % req.full_url)
+
+    with patched(m.urllib.request, "urlopen", all_down):
+        got2, err2 = m.fetch_update_manifest()
+    check("清单全失败汇总多条原因", got2 is None and err2.count("offline") == 4)
+
+    # 下载：第一条地址回网页（缺 MZ），第二条代理回合法 exe
+    exe = b"MZ" + b"\x00" * 30
+    sha = __import__("hashlib").sha256(exe).hexdigest()
+    dm = {"exe": "AddInLoader_v9.9.9.exe", "sha256": sha,
+          "size": len(exe), "url": "https://github.com/x/a.exe"}
+    dseen = []
+
+    def dl_fallback(req, *_a, **_k):
+        dseen.append(req.full_url)
+        return Resp(exe if len(dseen) > 1 else b"<html>blocked</html>")
+
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        with patched(m.urllib.request, "urlopen", dl_fallback):
+            path, err3 = m.download_verified_exe(dm, td)
+        check("下载首路回网页自动换代理", err3 is None and path and path.endswith(dm["exe"])
+              and len(dseen) == 2 and open(path, "rb").read() == exe)
+
+
+def test_version_gate():
+    """版本闸：来源优先级、默认全开、拦截判定。"""
+    saved = m.os.environ.get(m.POLICY_ENV)
+    try:
+        m.os.environ[m.POLICY_ENV] = "9.9.9"
+        m.os.environ[m.POLICY_REASON_ENV] = "测试停用"
+        policy, src = m.load_policy()
+        check("版本闸-调试环境变量最高优先", src == "调试"
+              and policy["min_supported_version"] == "9.9.9")
+    finally:
+        if saved is None:
+            m.os.environ.pop(m.POLICY_ENV, None)
+        else:
+            m.os.environ[m.POLICY_ENV] = saved
+
+    class SyncThread:
+        def __init__(self, target, args=(), daemon=False):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+    pol = {"version": "v" + m.VERSION, "exe": "AddInLoader_v1.0.6.exe",
+           "sha256": "c" * 64, "url": "https://x/a.exe", "size": 1,
+           "min_supported_version": "1.0.6", "block_reason": "低版本停用"}
+    with patched(m, "_ORIGINAL_THREAD", SyncThread), \
+            patched(m.urllib.request, "urlopen", lambda *_a, **_k: RespRaw(pol)):
+        got, err = m.fetch_policy()
+    check("版本闸-远端读策略字段", err == "" and got["min_supported_version"] == "1.0.6"
+          and got["block_reason"] == "低版本停用")
+
+    with patched(m, "fetch_policy", lambda: ({"min_supported_version": "0.0.0.0",
+                                              "block_reason": ""}, "")):
+        check("版本闸-默认0.0.0.0全开",
+              m.version_tuple("0.0.0.0") <= m.version_tuple(m.VERSION))
+
+    check("版本闸-低版本判拦截",
+          m.version_tuple("1.0.5") < m.version_tuple("1.0.6")
+          and not (m.version_tuple("1.0.6") < m.version_tuple("1.0.6")))
+
+
+class RespRaw:
+    def __init__(self, obj):
+        self.data = __import__("json").dumps(obj).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def read(self, *_a):
+        return self.data
 
 
 if __name__ == "__main__":

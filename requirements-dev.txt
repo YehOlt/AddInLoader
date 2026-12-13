@@ -1,7 +1,9 @@
-# AddInLoader 打包依赖（不进 exe，仅本机开发用）
-# 安装：venv_build\Scripts\python -m pip install -r requirements-dev.txt
+# AddInLoader 开发工具依赖（不进 exe）—— 不钉版本，装出来就是最新版
+# 生成：2026-12-08 22:38 · 由 _docs\check_build.py --sync-req 写出，不手改
+# 安装：python -m pip install --upgrade -r requirements-dev.txt
+# 确需钉住某版时在这里写明原因，不要只写版本号
 
-nuitka==4.4.1
-zstandard==0.26.0
-pefile==2024.8.26
-packaging==26.3
+nuitka
+zstandard
+pefile
+packaging

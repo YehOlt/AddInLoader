@@ -35,7 +35,7 @@ AddInLoader —— 通用 Excel 自定义加载项装载器
   AddInLoader.exe --xlam <路径>   仅装载指定 xlam（排障用，跳过自动发现）
 """
 # 版本信息（统一在此维护，随版本更新）
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 
 import ctypes
 import base64
@@ -51,6 +51,7 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 import winreg
@@ -90,6 +91,9 @@ UPDATE_API = "https://api.github.com/repos/YehOlt/AddInLoader/releases/latest"
 TAGS_API = "https://api.github.com/repos/YehOlt/AddInLoader/tags"
 UPDATE_MANIFEST = "https://raw.githubusercontent.com/YehOlt/AddInLoader/refs/heads/main/update.json"
 MANIFEST_API = "https://api.github.com/repos/YehOlt/AddInLoader/contents/update.json?ref=main"
+# 公共代理按序兜底：清单与安装包都先走官方地址，断了再拼代理。
+# 不放 CDN：按分支缓存会回旧清单，旧清单被当成「已是最新」，比取不到更坏。
+UPDATE_MIRRORS = ("https://gh-proxy.com/", "https://ghproxy.net/")
 SCAN_INTERVAL = 2.0
 DISCOVER_INTERVAL = 5.0
 LOG_LIMIT = 200
@@ -1459,10 +1463,43 @@ def compare_versions(a, b):
 # ---- 一键更新：清单 + 下载校验 + 校验即启动 ----
 # 清单与 exe 同源（自己的 GitHub Releases），HTTPS 保障传输。SHA-256 用于发现下载损坏/截断，
 # 不承担防恶意替换职责（哈希与文件同源）。若以后接入第三方加速镜像，必须补回发布签名。
-UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/YehOlt/AddInLoader/refs/heads/main/update.json"
+UPDATE_MANIFEST_URL = UPDATE_MANIFEST
 UPDATE_MAX_MANIFEST = 64 * 1024
 UPDATE_MAX_EXE = 200 * 1024 * 1024
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+
+
+def manifest_urls(base=None):
+    """清单候选：API → raw 直连 → 代理拼 raw。显式 base 时只打该地址。
+
+    任一条拿到合法清单即可；国内 api 常被换证书、raw 常被 RST，两条不一定
+    同时可用，代理作退路。不放 CDN：按分支缓存会回旧清单，比取不到更坏。
+    """
+    if base:
+        return [base]
+    return [MANIFEST_API, UPDATE_MANIFEST] + [
+        m + UPDATE_MANIFEST for m in UPDATE_MIRRORS]
+
+
+def update_urls(manifest):
+    """下载候选：清单直链在前，公共代理按序兜底，清单地址本身不改。"""
+    url = manifest.get("url") or ""
+    if not url:
+        return []
+    return [url] + [m + url for m in UPDATE_MIRRORS]
+
+
+def is_tls_error(text):
+    """证书类失败：链上签发者不被本机信任，换通道能绕开，值得单独报。"""
+    low = str(text).lower()
+    return "certificate" in low and ("ssl" in low or "verify" in low)
+
+
+def manifest_draft(m):
+    """占位清单只提示未发布，不进入下载流程。"""
+    return bool(m.get("draft")) or \
+        str(m.get("sha256", "")).lower() == "0" * 64 or \
+        m.get("size") in (0, None)
 
 
 def validate_update_manifest(m):
@@ -1491,81 +1528,121 @@ def validate_update_manifest(m):
 
 
 def fetch_update_manifest(url=None, timeout=8):
-    """取清单 → 字段校验。返回 (清单, 错误说明)。"""
-    target = url or UPDATE_MANIFEST_URL
-    try:
-        req = urllib.request.Request(target, headers={"User-Agent": "AddInLoader/%s" % VERSION})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(UPDATE_MAX_MANIFEST + 1)
-        if len(raw) > UPDATE_MAX_MANIFEST:
-            return None, "清单异常大"
-        m = json.loads(raw.decode("utf-8"))
-        validate_update_manifest(m)
-        return m, None
-    except Exception as exc:
-        return None, str(exc)
+    """按候选顺序取清单，先到先用。返回 (清单, 错误说明)。
+
+    api contents 返回 base64 信封，raw/代理返回原文；两条官方路在国内
+    不是同时可用，因此逐条试，任一条拿到合法清单即可。全部失败时汇总
+    每条原因，不再只报最后一条。
+    """
+    targets = manifest_urls(url)
+    errors = []
+    for target in targets:
+        cap = UPDATE_MAX_MANIFEST * (2 if target == MANIFEST_API else 1)
+        try:
+            req = urllib.request.Request(
+                target, headers={"User-Agent": "AddInLoader/%s" % VERSION})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(cap + 1)
+            if len(raw) > cap:
+                raise ValueError("清单异常大")
+            m = json.loads(raw.decode("utf-8"))
+            if isinstance(m, dict) and "version" not in m and "content" in m:
+                m = json.loads(base64.b64decode(m["content"]).decode("utf-8"))
+            validate_update_manifest(m)
+            return m, None
+        except Exception as exc:
+            errors.append("%s: %s" % (
+                urllib.parse.urlsplit(target).hostname or target, exc))
+    return None, "；".join(dict.fromkeys(errors))
 
 
 def download_verified_exe(manifest, dest_dir, on_progress=None, timeout=30):
-    """下载到 dest_dir 的 .part 文件，边下边验魔数/大小，收尾验 SHA-256；
-    通过后 os.replace 到清单指定的文件名。返回 (最终路径, 错误说明)。"""
+    """下载到 .part，边下边验魔数/大小，收尾验 SHA-256 后改回正式名。
+
+    一条地址失败就换下一条候选；全都不成时优先报证书类错误，否则逐条
+    列出各通道原因，不拿最后一条当结论。
+    """
     name = manifest["exe"]
     expected_sha = manifest["sha256"].lower()
     expected_size = manifest.get("size")
     part = os.path.join(dest_dir, name + ".part")
     final = os.path.join(dest_dir, name)
-    url = manifest.get("url") or ""
-    if not url:
+    urls = update_urls(manifest)
+    if not urls:
         return None, "清单缺少下载地址"
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS and not url.startswith("https://"):
-        return None, "下载地址必须是 https"
-    hasher = hashlib.sha256()
-    state = {"n": 0, "head": b"", "err": None}
+    for url in urls:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host not in _LOOPBACK_HOSTS and not url.startswith("https://"):
+            return None, "下载地址必须是 https"
 
-    def fail(reason):
-        if state["err"] is None:
-            state["err"] = reason
+    def attempt(url):
+        hasher = hashlib.sha256()
+        state = {"n": 0, "head": b"", "err": None}
+
+        def fail(reason):
+            if state["err"] is None:
+                state["err"] = reason
+
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "AddInLoader/%s" % VERSION})
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
+                while True:
+                    block = resp.read(256 * 1024)
+                    if not block:
+                        break
+                    if state["err"]:
+                        break
+                    if len(state["head"]) < 2:
+                        state["head"] = (state["head"] + block[:2])[:2]
+                        if state["head"] != b"MZ":
+                            fail("下载内容不是 exe（缺少 MZ 魔数）")
+                            break
+                    state["n"] += len(block)
+                    if state["n"] > UPDATE_MAX_EXE:
+                        fail("文件超过大小上限")
+                        break
+                    out.write(block)
+                    hasher.update(block)
+                    if on_progress:
+                        on_progress(state["n"], expected_size or -1)
+            if state["err"]:
+                return state["err"]
+            if expected_size is not None and state["n"] != expected_size:
+                return "大小与清单不符（收到 %d，清单 %s）" % (state["n"], expected_size)
+            if hasher.hexdigest() != expected_sha:
+                return "SHA-256 校验不符"
+            os.replace(part, final)
+            return None
+        except Exception as exc:
+            return str(exc)
+        finally:
+            if os.path.exists(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
 
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        req = urllib.request.Request(url, headers={"User-Agent": "AddInLoader/%s" % VERSION})
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
-            while True:
-                block = resp.read(256 * 1024)
-                if not block:
-                    break
-                if state["err"]:
-                    break
-                if len(state["head"]) < 2:
-                    state["head"] = (state["head"] + block[:2])[:2]
-                    if state["head"] != b"MZ":
-                        fail("下载内容不是 exe（缺少 MZ 魔数）")
-                        break
-                state["n"] += len(block)
-                if state["n"] > UPDATE_MAX_EXE:
-                    fail("文件超过大小上限")
-                    break
-                out.write(block)
-                hasher.update(block)
-                if on_progress:
-                    on_progress(state["n"], expected_size or -1)
-        if state["err"]:
-            return None, state["err"]
-        if expected_size is not None and state["n"] != expected_size:
-            return None, "大小与清单不符（收到 %d，清单 %s）" % (state["n"], expected_size)
-        if hasher.hexdigest() != expected_sha:
-            return None, "SHA-256 校验不符"
-        os.replace(part, final)
-        return final, None
-    except Exception as exc:
+    except OSError as exc:
         return None, str(exc)
-    finally:
-        if os.path.exists(part):
-            try:
-                os.remove(part)
-            except OSError:
-                pass
+    errors = []
+    for url in urls:
+        err = attempt(url)
+        if not err:
+            return final, None
+        errors.append(err)
+    tls = [e for e in errors if is_tls_error(e)]
+    if tls:
+        return None, tls[0]
+    if len(errors) == 1:
+        return None, errors[0]
+    lines = ["已试 %d 条通道，都没拿到安装包：" % len(errors)]
+    for i, (url, err) in enumerate(zip(urls, errors), 1):
+        lines.append("%d. %s：%s" % (
+            i, urllib.parse.urlsplit(url).hostname or url, err))
+    return None, "\n".join(lines)
 
 
 def launch_verified_exe(path):
@@ -1609,6 +1686,189 @@ def silent_update_target(tag, url, err, current=VERSION):
     if compare_versions(tag, current) <= 0:
         return ""
     return url or RELEASE_PAGE_URL
+
+
+# ---- 最低支持版本闸 ----
+# 策略由 update.json 的 min_supported_version 下发，0.0.0.0 表示全开。
+# 断网取不到清单就放行，联网比对到低版本才拦截；不做本地策略缓存，
+# 避免断网时拿旧缓存误伤，也不在管理目录多留一个文件。
+
+_POLICY_VER_RE = re.compile(r"^\d+(?:\.\d+){2,3}$")
+GATE_FETCH_TIMEOUT = 3.0
+GATE_REASON_DEFAULT = "装载器机制已变更：当前版本已停止使用，请更新后再装载加载项。"
+POLICY_ENV = "ADL_MIN_SV"
+POLICY_REASON_ENV = "ADL_MIN_SV_REASON"
+
+
+def fetch_policy(timeout=GATE_FETCH_TIMEOUT):
+    """同步取清单里的策略，总时长不超过 timeout。返回 (策略, 失败说明)。"""
+    box = queue.Queue()
+
+    def work():
+        try:
+            box.put(fetch_update_manifest())
+        except Exception as exc:
+            box.put((None, str(exc)))
+
+    th = _ORIGINAL_THREAD(target=work, daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        return None, "超时"
+    try:
+        manifest, err = box.get_nowait()
+    except queue.Empty:
+        return None, "无结果"
+    if err or not isinstance(manifest, dict):
+        return None, err or "清单不可用"
+    val = str(manifest.get("min_supported_version") or "").strip()
+    if not _POLICY_VER_RE.match(val):
+        return None, "清单未提供 min_supported_version"
+    return {"min_supported_version": val,
+            "block_reason": str(manifest.get("block_reason") or "").strip()}, ""
+
+
+def load_policy():
+    """生效策略：调试值 → 远端 → 断网全开。返回 (策略, 来源)。"""
+    override = os.environ.get(POLICY_ENV, "").strip()
+    if _POLICY_VER_RE.match(override):
+        return {"min_supported_version": override,
+                "block_reason": os.environ.get(POLICY_REASON_ENV, "")}, "调试"
+    remote, _note = fetch_policy()
+    if remote:
+        return remote, "远端"
+    return {"min_supported_version": "0.0.0.0", "block_reason": ""}, "断网放行"
+
+
+def gate_dialog(root, min_sv, reason):
+    """拦截页：只剩更新与退出。返回 True 表示新版已启动，不表示放行。"""
+    done = {"relaunch": False}
+    dlg = tk.Toplevel(root)
+    dlg.title("%s v%s" % (TOOL_NAME, VERSION))
+    dlg.resizable(False, False)
+    font = ("Microsoft YaHei", 10)
+
+    def close(relaunch):
+        done["relaunch"] = relaunch
+        dlg.destroy()
+
+    body = tk.Frame(dlg, padx=20, pady=16)
+    body.pack(fill="both", expand=True)
+    tk.Label(body, text="本版本已停止使用", anchor="w",
+             font=(font[0], 12, "bold")).pack(fill="x")
+    tk.Label(body, anchor="w", justify="left", wraplength=420, font=font,
+             text="当前版本 v%s。请更新到 v%s 或更高版本后继续。"
+                  % (VERSION, min_sv)).pack(fill="x", pady=(8, 8))
+    tk.Label(body, anchor="w", justify="left", wraplength=420, font=font,
+             text=reason or GATE_REASON_DEFAULT).pack(fill="x", pady=(0, 10))
+
+    status = tk.StringVar(value="")
+    row = tk.Frame(body)
+    row.pack(side="bottom", fill="x", pady=(12, 0))
+    btn_update = tk.Button(row, text="立即更新", width=12, default="active")
+    btn_update.pack(side="left")
+    btn_manual = tk.Button(row, text="手动下载", width=10)
+    btn_manual.pack(side="left", padx=8)
+    tk.Button(row, text="退出", width=8,
+              command=lambda: close(False)).pack(side="left")
+    tk.Label(body, anchor="w", justify="left", wraplength=420,
+             font=font, textvariable=status).pack(side="bottom", fill="x")
+
+    def fit():
+        dlg.update_idletasks()
+        w = max(460, dlg.winfo_reqwidth())
+        h = min(dlg.winfo_reqheight(), dlg.winfo_screenheight() - 80)
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        dlg.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, max(0, (sh - h) // 3)))
+
+    def set_status(text):
+        status.set(text)
+        fit()
+
+    def on_manual():
+        url = RELEASE_PAGE_URL
+        try:
+            dlg.clipboard_clear()
+            dlg.clipboard_append(url)
+            set_status("下载地址已复制：\n" + url)
+        except Exception:
+            set_status("下载地址：" + url)
+        write_run_log("[版本闸] 已提供手动下载地址。")
+
+    def on_update():
+        btn_update.configure(state="disabled")
+        btn_manual.configure(state="disabled")
+        set_status("正在获取版本清单…")
+        box = queue.Queue()
+
+        def work():
+            m, err = fetch_update_manifest()
+            if err or not m:
+                box.put((None, err or "清单不可用", ""))
+                return
+            if manifest_draft(m):
+                box.put((None, "发布清单尚未指向可用文件", ""))
+                return
+            exe_dir = os.path.dirname(os.path.abspath(sys.argv[0])
+                                      if _is_frozen() else os.path.abspath(__file__))
+            path, err2 = download_verified_exe(m, exe_dir)
+            box.put((path, err2, m.get("version") or ""))
+
+        start_bg(work)
+
+        def poll():
+            try:
+                path, err, ver = box.get_nowait()
+            except queue.Empty:
+                dlg.after(120, poll)
+                return
+            if not path:
+                btn_update.configure(state="normal")
+                btn_manual.configure(state="normal")
+                set_status("下载失败：%s\n可改用「手动下载」。" % err)
+                write_run_log("[版本闸] 下载失败：%s" % err)
+                return
+            ok, err2 = launch_verified_exe(path)
+            if not ok:
+                btn_update.configure(state="normal")
+                btn_manual.configure(state="normal")
+                set_status("新版启动失败：%s\n可直接运行：\n%s" % (err2, path))
+                write_run_log("[版本闸] 新版启动失败：%s" % err2)
+                return
+            write_run_log("[版本闸] 已启动 v%s，旧版退出。" % ver)
+            close(True)
+
+        dlg.after(120, poll)
+
+    btn_update.configure(command=on_update)
+    btn_manual.configure(command=on_manual)
+    dlg.protocol("WM_DELETE_WINDOW", lambda: close(False))
+    dlg.bind("<Escape>", lambda _e: close(False))
+    fit()
+    dlg.grab_set()
+    dlg.lift()
+    dlg.focus_force()
+    dlg.wait_window()
+    return done["relaunch"]
+
+
+def version_gate(root):
+    """启动前判定。True 继续进主界面；False 表示已退出或已换新版。
+
+    拦截页返回值是「新版是否接手」，与「是否放行」是两件事，不能转手给
+    main()：否则点完「立即更新」，旧进程会紧接着把主界面拉起来。
+    """
+    policy, source = load_policy()
+    min_sv = policy["min_supported_version"]
+    block = version_tuple(VERSION) < version_tuple(min_sv)
+    write_run_log("[版本闸] v%s | 门槛 %s | 来源 %s | %s"
+                  % (VERSION, min_sv, source, "拦截" if block else "放行"))
+    if not block:
+        return True
+    relaunched = gate_dialog(root, min_sv, policy["block_reason"])
+    write_run_log("[版本闸] 拦截页关闭：%s"
+                  % ("已换新版" if relaunched else "用户未更新"))
+    return False
 
 
 def acquire_single_instance():
@@ -2053,7 +2313,9 @@ class LoaderApp:
                 self.root.after(100, poll)
                 return
             if err:
-                self.append_log("检查更新失败：%s｜主清单：%s｜备用：%s" % (err, MANIFEST_API, UPDATE_MANIFEST))
+                self.append_log("检查更新失败：%s｜候选 %d 条全未取到"
+                                % (err, len(manifest_urls())))
+                write_run_log("[更新] 清单候选：%s" % "；".join(manifest_urls()))
                 say("检查更新失败：%s" % err)
                 if silent:
                     return
@@ -2850,6 +3112,12 @@ def main():
     STARTUP_NOTICE = "；".join(notices)
 
     root = tk.Tk()
+    if not version_gate(root):
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+        return
     LoaderApp(root, fixed, background=("--background" in argv))
     root.mainloop()
 

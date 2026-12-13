@@ -1,7 +1,7 @@
-# AddInLoader 运行时依赖
-# 导出：2026-11-23，取自 venv_build 实际安装版本
-# 重建：py -3.12 -m venv venv_build
-#      venv_build\Scripts\python -m pip install -r requirements.txt
-# 打包工具见 requirements-dev.txt
+# AddInLoader 环境快照 —— 打出当前版本夹这版 exe 时装的实际版本
+# 生成：2026-12-08 22:38 · 由 _docs\check_build.py --sync-req 写出，不手改
+# 用途：回溯「这版 exe 对应哪些版本」，不是安装清单
+# 禁止 pip install -r 本文件：里面是历史版本号，装下去等于把全局环境降级
+# 要补依赖：python -m pip install --upgrade <包名>
 
 comtypes==1.5.0

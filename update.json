@@ -1,9 +1,11 @@
 {
-  "version": "v1.0.5",
-  "page": "https://github.com/YehOlt/AddInLoader/releases/tag/v1.0.5",
-  "pub_date": "2026-12-01T06:34:30Z",
-  "exe": "AddInLoader_v1.0.5.exe",
-  "sha256": "8b9cfb91fab801ab5547fa77dabd06785c5d848d2767f64684a30322e0e5ade1",
-  "size": 10017280,
-  "url": "https://github.com/YehOlt/AddInLoader/releases/download/v1.0.5/AddInLoader_v1.0.5.exe?v=105"
+  "version": "v1.0.6",
+  "page": "https://github.com/YehOlt/AddInLoader/releases/tag/v1.0.6",
+  "pub_date": "2026-12-13T07:54:00Z",
+  "exe": "AddInLoader_v1.0.6.exe",
+  "sha256": "c995d0fd4590faf55482899511533aecc2157f97374cec1ef7b1d1b7a66a71a8",
+  "size": 9838080,
+  "url": "https://github.com/YehOlt/AddInLoader/releases/download/v1.0.6/AddInLoader_v1.0.6.exe?v=106",
+  "min_supported_version": "0.0.0.0",
+  "block_reason": ""
 }

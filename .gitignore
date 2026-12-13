@@ -25,3 +25,6 @@ third_party_licenses.zip
 参考/
 测试用/
 xlam/
+
+# 打包要点只留本地，不进 git
+AddInLoader_打包要点.md
